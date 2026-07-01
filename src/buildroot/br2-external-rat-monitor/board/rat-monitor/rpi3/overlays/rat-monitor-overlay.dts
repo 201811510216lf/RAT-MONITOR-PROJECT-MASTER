@@ -1,0 +1,58 @@
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+    compatible = "brcm,bcm2710";
+
+    fragment@0 {
+        target = <&i2c1>;
+        __overlay__ {
+            status = "okay";
+            clock-frequency = <800000>;
+
+            mlx90640: thermal-camera@33 {
+                compatible = "melexis,mlx90640";
+                reg = <0x33>;
+                status = "okay";
+            };
+        };
+    };
+
+    fragment@1 {
+        target-path = "/";
+        __overlay__ {
+            i2c3: i2c-gpio-3 {
+                compatible = "i2c-gpio";
+                sda-gpios = <&gpio 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+                scl-gpios = <&gpio 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+                i2c-gpio,delay-us = <5>;
+                #address-cells = <1>;
+                #size-cells = <0>;
+                status = "okay";
+
+                htu21d@40 {
+                    compatible = "meas,htu21";
+                    reg = <0x40>;
+                    status = "okay";
+                };
+            };
+        };
+    };
+
+    fragment@2 {
+        target-path = "/";
+        __overlay__ {
+            leds {
+                compatible = "gpio-leds";
+                acquisition-led {
+                    label = "rat-monitor:acquisition";
+                    gpios = <&gpio 17 GPIO_ACTIVE_HIGH>;
+                    default-state = "off";
+                };
+            };
+        };
+    };
+};
+

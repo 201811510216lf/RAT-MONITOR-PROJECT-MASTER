@@ -1,0 +1,5 @@
+config BR2_PACKAGE_MLX90640_DRIVER
+    bool "mlx90640 kernel driver"
+    help
+      Build the rat monitor MLX90640 kernel driver.
+

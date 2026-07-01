@@ -1,0 +1,13 @@
+numpy
+pandas
+paho-mqtt
+smbus2
+gpiozero
+adafruit-blinka
+adafruit-circuitpython-mlx90640
+torch
+gpytorch
+scikit-learn
+joblib
+matplotlib
+
