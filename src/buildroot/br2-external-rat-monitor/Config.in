@@ -1,0 +1,4 @@
+menu "Rat monitor packages"
+source "$BR2_EXTERNAL_RAT_MONITOR_PATH/package/mlx90640-driver/Config.in"
+endmenu
+

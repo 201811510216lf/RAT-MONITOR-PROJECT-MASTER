@@ -1,0 +1,14 @@
+[Unit]
+Description=Rat thermal monitoring web page
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER/.venv/bin/python -m http.server 8000
+WorkingDirectory=/home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER/src/web
+User=yanglab
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+

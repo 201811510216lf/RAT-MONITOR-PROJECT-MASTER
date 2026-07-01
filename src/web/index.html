@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MLX90640 Feature Saving</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.5.2/dist/css/bootstrap.min.css">
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        body {
+            background-color: #f8f9fa;
+            color: #243447;
+            font-family: Arial, sans-serif;
+        }
+        .container {
+            max-width: 1400px;
+            padding: 20px;
+        }
+        .card {
+            background: white;
+            border: none;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+            margin-bottom: 24px;
+        }
+        .card-header {
+            background: #255c99;
+            color: white;
+            font-weight: 600;
+        }
+        .heatmap-container {
+            display: flex;
+            justify-content: center;
+            overflow-x: auto;
+            padding: 16px;
+        }
+        svg {
+            min-width: 640px;
+            border-radius: 6px;
+        }
+        .horizontal-table-container {
+            overflow-x: auto;
+            width: 100%;
+        }
+        .horizontal-table {
+            white-space: nowrap;
+            margin-bottom: 0;
+        }
+        .horizontal-table th {
+            background: #255c99;
+            color: white;
+            font-weight: 500;
+            text-align: center;
+        }
+        .horizontal-table td {
+            text-align: center;
+            transition: background-color 0.3s ease;
+        }
+        .save-button {
+            position: fixed;
+            right: 30px;
+            bottom: 30px;
+            z-index: 1000;
+            border: none;
+            border-radius: 24px;
+            padding: 14px 26px;
+            background: #255c99;
+            color: white;
+            font-weight: 600;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.18);
+        }
+        .save-button.saving {
+            background: #1f8f4d;
+        }
+        .save-button.disabled {
+            background: #6c757d;
+            pointer-events: none;
+        }
+        .save-status {
+            position: fixed;
+            right: 30px;
+            bottom: 88px;
+            z-index: 1000;
+            max-width: 520px;
+            border-radius: 8px;
+            padding: 10px 16px;
+            color: white;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+        .save-status.show {
+            opacity: 1;
+        }
+        .save-status.success {
+            background: #1f8f4d;
+        }
+        .save-status.error {
+            background: #c73636;
+        }
+    </style>
+</head>
+<body>
+    <div class="container mt-4">
+        <h1 class="mb-4 text-center">MLX90640 Feature Saving</h1>
+        <div id="connectionStatus" class="alert alert-info">正在连接 MQTT...</div>
+
+        <div class="card">
+            <div class="card-header">Temperature Heatmap</div>
+            <div class="card-body">
+                <div class="heatmap-container">
+                    <svg id="heatmapSVG" width="640" height="480"></svg>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">Prediction</div>
+            <div class="card-body">
+                <div class="horizontal-table-container">
+                    <table class="table table-bordered horizontal-table">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Predicted</th>
+                                <th>Env Temp</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td id="time">N/A</td>
+                                <td id="predictedTemperature">N/A</td>
+                                <td id="environmentTemperature">N/A</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="saveStatus" class="save-status">Save Status</div>
+    <button id="saveButton" class="save-button disabled">Start Saving</button>
+
+    <script>
+        const mqttHost = window.location.hostname;
+        const mqttPort = 8080;
+        const possiblePaths = ['/mqtt', ''];
+        let currentPathIndex = 0;
+        let mqttBroker = `ws://${mqttHost}:${mqttPort}${possiblePaths[currentPathIndex]}`;
+        let isConnected = false;
+        let isSaving = false;
+        let connectionAttempts = 0;
+        const MAX_CONNECTION_ATTEMPTS = 3;
+        const MQTT_TOPIC_SAVE_CONTROL = "sensor/save_control";
+        const MQTT_TOPIC_SAVE_STATUS = "sensor/save_status";
+        const MQTT_TOPIC_DISPLAY = "sensor/display";
+        const saveButton = document.getElementById('saveButton');
+        const saveStatus = document.getElementById('saveStatus');
+
+        const options = {
+            connectTimeout: 8000,
+            clientId: 'webClient-' + Math.random().toString(16).substring(2, 10),
+            reconnectPeriod: 2000,
+            keepalive: 60,
+            clean: true,
+            rejectUnauthorized: false
+        };
+
+        document.getElementById('connectionStatus').innerText = `正在连接到 ${mqttBroker}...`;
+        let client = mqtt.connect(mqttBroker, options);
+
+        function tryNextPath() {
+            currentPathIndex++;
+            if (currentPathIndex >= possiblePaths.length) {
+                document.getElementById('connectionStatus').innerText = "所有 WebSocket 连接尝试均失败";
+                document.getElementById('connectionStatus').className = "alert alert-danger";
+                return;
+            }
+
+            mqttBroker = `ws://${mqttHost}:${mqttPort}${possiblePaths[currentPathIndex]}`;
+            document.getElementById('connectionStatus').innerText = `尝试连接到 ${mqttBroker}...`;
+            if (client) client.end(true);
+            client = mqtt.connect(mqttBroker, options);
+            bindMqttEvents(client);
+        }
+
+        function bindMqttEvents(client) {
+            client.on('connect', () => {
+                document.getElementById('connectionStatus').innerText = "MQTT 连接成功";
+                document.getElementById('connectionStatus').className = "alert alert-success";
+                isConnected = true;
+                connectionAttempts = 0;
+                saveButton.classList.remove('disabled');
+
+                client.subscribe(MQTT_TOPIC_DISPLAY);
+                client.subscribe("sensor/temperature");
+                client.subscribe(MQTT_TOPIC_SAVE_STATUS);
+            });
+
+            client.on('message', (topic, message) => {
+                if (topic === MQTT_TOPIC_SAVE_STATUS) {
+                    try {
+                        const data = JSON.parse(message.toString());
+                        showSaveStatus(data.status, data.message);
+                    } catch (error) {
+                        console.error("Save status parse error:", error);
+                    }
+                    return;
+                }
+
+                if (topic === MQTT_TOPIC_DISPLAY) {
+                    try {
+                        const data = JSON.parse(message.toString());
+                        document.getElementById('time').innerText = data.time;
+                        updateCell('environmentTemperature', data.environmentTemperature);
+                        updateCell('predictedTemperature', data.predictedTemperature);
+                    } catch (error) {
+                        console.error("Display data parse error:", error);
+                    }
+                    return;
+                }
+
+                if (topic === "sensor/temperature") {
+                    try {
+                        const temperatures = JSON.parse(message.toString());
+                        if (Array.isArray(temperatures) && temperatures.length === 24 && temperatures[0].length === 32) {
+                            updateHeatmap(temperatures);
+                        }
+                    } catch (error) {
+                        console.error("Temperature parse error:", error);
+                    }
+                }
+            });
+
+            client.on('reconnect', () => {
+                connectionAttempts++;
+                document.getElementById('connectionStatus').innerText = `尝试重新连接... (${connectionAttempts}/${MAX_CONNECTION_ATTEMPTS})`;
+                document.getElementById('connectionStatus').className = "alert alert-warning";
+                if (connectionAttempts >= MAX_CONNECTION_ATTEMPTS) {
+                    tryNextPath();
+                }
+            });
+
+            client.on('error', (error) => {
+                document.getElementById('connectionStatus').innerText = `MQTT 连接失败: ${error.message}`;
+                document.getElementById('connectionStatus').className = "alert alert-danger";
+                if (error.message.includes("connect") && !isConnected) {
+                    setTimeout(tryNextPath, 1000);
+                }
+            });
+
+            client.on('offline', () => {
+                isConnected = false;
+                saveButton.classList.add('disabled');
+                document.getElementById('connectionStatus').innerText = "MQTT 离线";
+                document.getElementById('connectionStatus').className = "alert alert-warning";
+            });
+        }
+
+        bindMqttEvents(client);
+
+        function updateCell(id, value) {
+            const cell = document.getElementById(id);
+            cell.innerText = value !== null ? Number(value).toFixed(2) : 'N/A';
+            cell.style.backgroundColor = '#d4edda';
+            setTimeout(() => cell.style.backgroundColor = '', 500);
+        }
+
+        function updateHeatmap(data) {
+            const flatData = data.flat();
+            const minTemp = d3.min(flatData);
+            const maxTemp = d3.max(flatData);
+            const svg = d3.select("#heatmapSVG");
+            const cellSize = Math.min(svg.attr("width") / 32, svg.attr("height") / 24);
+            const cells = svg.selectAll(".cell").data(flatData);
+
+            cells.enter().append("rect")
+                .attr("class", "cell")
+                .attr("x", (d, i) => (i % 32) * cellSize)
+                .attr("y", (d, i) => Math.floor(i / 32) * cellSize)
+                .attr("width", cellSize)
+                .attr("height", cellSize)
+                .attr("fill", d => temperatureToRGB(d, minTemp, maxTemp));
+
+            cells.attr("fill", d => temperatureToRGB(d, minTemp, maxTemp));
+            cells.exit().remove();
+        }
+
+        function temperatureToRGB(tempValue, lowerLimit, upperLimit) {
+            const grayValue = temperatureToGray(tempValue, lowerLimit, upperLimit);
+            return grayToPse2Color(grayValue);
+        }
+
+        function temperatureToGray(tempValue, lowerLimit, upperLimit) {
+            if (tempValue <= lowerLimit) return 0;
+            if (tempValue >= upperLimit) return 255;
+            return Math.round(((tempValue - lowerLimit) / (upperLimit - lowerLimit)) * 255);
+        }
+
+        function grayToPse2Color(grayValue) {
+            let r;
+            let g;
+            let b;
+            if (grayValue <= 63) {
+                r = 0;
+                g = 0;
+                b = Math.round((grayValue * 255) / 64);
+            } else if (grayValue <= 127) {
+                r = 0;
+                g = Math.round(((grayValue - 64) * 255) / 64);
+                b = Math.round(((127 - grayValue) * 255) / 64);
+            } else if (grayValue <= 191) {
+                r = Math.round(((grayValue - 128) * 255) / 64);
+                g = 255;
+                b = 0;
+            } else {
+                r = 255;
+                g = Math.round(((255 - grayValue) * 255) / 64);
+                b = 0;
+            }
+            return `rgb(${r},${g},${b})`;
+        }
+
+        function showSaveStatus(status, message) {
+            saveStatus.textContent = message;
+            saveStatus.className = 'save-status show ' + status;
+            setTimeout(() => {
+                saveStatus.className = 'save-status';
+            }, 3000);
+        }
+
+        saveButton.addEventListener('click', () => {
+            if (!isConnected) return;
+            isSaving = !isSaving;
+            const command = isSaving ? 'start_save' : 'stop_save';
+            saveButton.textContent = isSaving ? 'Stop Saving' : 'Start Saving';
+            saveButton.classList.toggle('saving', isSaving);
+            client.publish(MQTT_TOPIC_SAVE_CONTROL, JSON.stringify({
+                command: command,
+                timestamp: new Date().toISOString()
+            }));
+        });
+    </script>
+</body>
+</html>
