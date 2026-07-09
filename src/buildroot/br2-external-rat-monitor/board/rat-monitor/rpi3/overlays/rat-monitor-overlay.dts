@@ -15,6 +15,7 @@
             mlx90640: thermal-camera@33 {
                 compatible = "melexis,mlx90640";
                 reg = <0x33>;
+                melexis,refresh-rate-code = <2>;
                 status = "okay";
             };
         };
@@ -55,4 +56,3 @@
         };
     };
 };
-

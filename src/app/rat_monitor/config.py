@@ -14,8 +14,11 @@ class MqttConfig:
 
 @dataclass
 class SensorConfig:
-    mlx_i2c_frequency: int = 800_000
-    mlx_refresh_hz: int = 2
+    mlx_device: str = "/dev/mlx90640"
+    mlx_refresh_rate_code: int = 2
+    mlx_calibration_library: Path = Path("src/native/build/libmlx90640_calibration.so")
+    mlx_emissivity: float = 0.95
+    mlx_reflected_temperature_shift_c: float = 8.0
     htu21d_bus: int = 3
     htu21d_address: int = 0x40
     led_gpio: int = 17

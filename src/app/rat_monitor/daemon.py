@@ -28,7 +28,11 @@ def run(simulate: bool = False) -> None:
     storage = DataStorage(cfg.runtime.data_dir)
 
     mlx = FakeMLX90640Reader() if simulate else MLX90640Reader(
-        cfg.sensor.mlx_i2c_frequency, cfg.sensor.mlx_refresh_hz
+        device=cfg.sensor.mlx_device,
+        calibration_library=cfg.sensor.mlx_calibration_library,
+        refresh_rate_code=cfg.sensor.mlx_refresh_rate_code,
+        emissivity=cfg.sensor.mlx_emissivity,
+        reflected_temperature_shift_c=cfg.sensor.mlx_reflected_temperature_shift_c,
     )
     htu = None if simulate else HTU21D(cfg.sensor.htu21d_bus, cfg.sensor.htu21d_address)
     if htu is not None:
@@ -42,14 +46,20 @@ def run(simulate: bool = False) -> None:
         sequence += 1
         start = time.time()
 
-        if simulate:
-            environment_temperature = 24.0
-            relative_humidity = 55.0
-        else:
-            environment_temperature = float(htu.read_temperature())
-            relative_humidity = float(htu.read_humidity())
+        try:
+            if simulate:
+                environment_temperature = 24.0
+                relative_humidity = 55.0
+            else:
+                environment_temperature = float(htu.read_temperature())
+                relative_humidity = float(htu.read_humidity())
 
-        frame = np.round(mlx.read_frame(), 2)
+            frame = np.round(mlx.read_frame(), 2)
+        except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+            bus.publish_status("sensor_error", str(exc))
+            time.sleep(1.0)
+            continue
+
         result = extract_thermal_features(frame, environment_temperature)
 
         predicted = None
@@ -60,11 +70,15 @@ def run(simulate: bool = False) -> None:
             except Exception as exc:
                 bus.publish_status("model_error", str(exc))
 
+        raw = getattr(mlx, "last_raw_frame", None)
         display = {
             "time": timestamp,
-            "sequence": sequence,
+            "sequence": raw.sequence if raw is not None else sequence,
+            "subpage": raw.subpage if raw is not None else None,
+            "driverFlags": raw.flags if raw is not None else None,
             "environmentTemperature": round(environment_temperature, 2),
             "relativeHumidity": round(relative_humidity, 2),
+            "sensorAmbientTemperature": getattr(mlx, "last_ambient_temperature", None),
             "threshold": round(result.values["threshold"], 2),
             "predictedTemperature": None if predicted is None else round(predicted, 4),
             "frameValid": result.frame_valid,
@@ -92,4 +106,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

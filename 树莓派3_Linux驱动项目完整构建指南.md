@@ -1057,100 +1057,177 @@ MLX90640驱动负责：
 
 Linux内核代码不应执行PyTorch，也不应直接使用浮点运算。建议驱动输出原始帧和校准区数据，用户态库完成摄氏温度换算。
 
-### 16.2 推荐接口
+### 16.2 当前项目实现的寄存器协议
 
-第一版可使用`miscdevice`，形成：
+MLX90640不是8位SMBus command设备，必须使用raw I2C传输：先发送2字节大端寄存器地址，再连续读取2N字节数据。当前驱动不再使用`i2c_smbus_read_word_data()`。
+
+驱动使用的关键地址：
+
+```text
+0x2400  EEPROM起始地址，连续读取832 words
+0x0400  RAM帧起始地址，连续读取832 words
+0x8000  状态寄存器，bit3=data ready，bit0=subpage
+0x800D  控制寄存器，bits 9:7=刷新率代码
+```
+
+单次I2C传输最多读取32 words，长区域分块连续读取。每次传输失败最多重试3次，并在驱动统计中累计I2C错误。
+
+一帧提供给Melexis校准API的834 words定义为：
+
+```text
+words[0..831]  从0x0400读取的RAM
+words[832]     控制寄存器0x800D
+words[833]     状态寄存器bit0对应的subpage
+```
+
+### 16.3 `/dev/mlx90640` UAPI
+
+驱动使用`miscdevice`形成：
 
 ```text
 /dev/mlx90640
 ```
 
-每一帧使用固定协议：
+公共头文件：
+
+```text
+include/rat_monitor_ioctl.h
+```
+
+核心帧协议：
 
 ```c
-#define MLX90640_RAW_WORDS 834
-
-struct mlx90640_packet {
+struct rat_mlx90640_raw_frame {
     uint32_t magic;
-    uint16_t version;
-    uint16_t word_count;
-    uint64_t sequence;
+    uint32_t version;
+    uint32_t sequence;
+    uint32_t word_count;
     uint64_t timestamp_ns;
     int32_t status;
-    uint16_t raw[MLX90640_RAW_WORDS];
+    uint16_t status_register;
+    uint16_t control_register;
+    uint16_t subpage;
+    uint16_t flags;
+    uint16_t words[834];
 };
 ```
 
-协议必须包含`magic`、版本号、长度、帧号和时间戳，避免以后扩展时用户态误读旧数据。
+`read()`每次返回一个完整固定长度帧；缓冲区太小返回`EMSGSIZE`。非阻塞读取无帧时返回`EAGAIN`。
 
-### 16.3 驱动源码结构
-
-```text
-package/mlx90640-driver/src/
-├── mlx90640_i2c.c
-├── mlx90640_uapi.h
-├── Makefile
-└── README.md
-```
-
-模块Makefile：
-
-```make
-obj-m += mlx90640_i2c.o
-```
-
-驱动至少实现：
-
-```c
-static int mlx90640_probe(struct i2c_client *client);
-static void mlx90640_remove(struct i2c_client *client);
-static ssize_t mlx90640_read(struct file *file, char __user *buf,
-                             size_t count, loff_t *ppos);
-static __poll_t mlx90640_poll(struct file *file, poll_table *wait);
-```
-
-匹配表应包括：
-
-```c
-static const struct of_device_id mlx90640_of_match[] = {
-    { .compatible = "melexis,mlx90640" },
-    { }
-};
-MODULE_DEVICE_TABLE(of, mlx90640_of_match);
-```
-
-### 16.4 并发与采集方式
-
-建议采用：
+ioctl：
 
 ```text
-延迟工作队列/内核线程
-        ↓
-读取新帧
-        ↓
-写入kfifo环形缓冲区
-        ↓
-wake_up_interruptible()
-        ↓
-用户态read()/poll()
+RAT_MLX90640_IOC_GET_EEPROM       获取缓存的832-word EEPROM
+RAT_MLX90640_IOC_SET_REFRESH_RATE 设置刷新率代码0..7
+RAT_MLX90640_IOC_GET_STATS        获取采集/丢帧/I2C/完整性错误统计
+RAT_MLX90640_IOC_FLUSH            清空kfifo
 ```
 
-不要在高分辨率定时器回调中执行完整I2C帧读取。I2C访问可能休眠，应放在线程或工作队列中。
+### 16.4 驱动源码结构
 
-### 16.5 驱动验证
+```text
+RAT-MONITOR-PROJECT-MASTER/
+├── include/rat_monitor_ioctl.h
+├── src/kernel/
+│   ├── mlx90640_i2c.c
+│   ├── Makefile
+│   └── README.md
+├── lib/rat_mlx90640_read.c
+└── src/buildroot/br2-external-rat-monitor/
+    └── package/mlx90640-driver/
+        ├── Config.in
+        └── mlx90640-driver.mk
+```
+
+驱动实现链路：
+
+```text
+delayed_work
+  -> 读取0x8000 data-ready
+  -> 清状态
+  -> 连续读取0x0400的832 words
+  -> 读取0x800D和subpage
+  -> 基本完整性检查
+  -> 写入16帧kfifo
+  -> wake_up_interruptible()
+  -> 用户态poll()/read()
+```
+
+I2C操作可以休眠，所以采集发生在延迟工作队列中，不在硬中断或高分辨率定时器回调中执行。
+
+### 16.5 编译与安装
+
+在树莓派内核头文件已安装的环境中：
 
 ```bash
-modinfo mlx90640_i2c.ko
-insmod mlx90640_i2c.ko
+cd RAT-MONITOR-PROJECT-MASTER/src/kernel
+make
+sudo insmod mlx90640_i2c.ko
+```
+
+检查：
+
+```bash
 dmesg | tail -n 50
 ls -l /dev/mlx90640
-```
-
-检查绑定关系：
-
-```bash
 readlink /sys/bus/i2c/devices/1-0033/driver
 ```
+
+Buildroot中启用：
+
+```text
+Target packages
+  Rat monitor packages
+    mlx90640 kernel driver
+```
+
+### 16.6 用户态原始帧验证
+
+项目提供真实的`poll()+read()+ioctl()`测试程序：
+
+```bash
+cd RAT-MONITOR-PROJECT-MASTER/lib
+cc -I../include rat_mlx90640_read.c -o rat_mlx90640_read
+sudo ./rat_mlx90640_read /dev/mlx90640
+```
+
+输出必须包含：
+
+- EEPROM magic、版本和832-word长度；
+- frame sequence；
+- subpage 0/1；
+- 状态寄存器和控制寄存器；
+- captured、dropped、i2c_errors、integrity_errors统计。
+
+### 16.7 温度校准边界
+
+驱动输出的是原始RAM和EEPROM，不是摄氏温度。项目通过Melexis官方Apache-2.0校准API在用户态完成：
+
+```text
+EEPROM -> MLX90640_ExtractParameters()
+834-word frame -> MLX90640_GetTa()
+834-word frame -> MLX90640_CalculateTo()
+坏点/异常点 -> MLX90640_BadPixelsCorrection()
+两个subpage合并 -> 24x32摄氏温度矩阵
+```
+
+准备官方库并编译桥接库：
+
+```bash
+cd RAT-MONITOR-PROJECT-MASTER
+./scripts/fetch_melexis_library.sh
+make -C src/native
+```
+
+生成：
+
+```text
+src/native/build/libmlx90640_calibration.so
+```
+
+如果GitHub暂时无法访问，不能退回到伪造温度公式；应在可联网电脑下载`melexis/mlx90640-library`后复制到`vendor/melexis-mlx90640/`。
+
+### 16.8 驱动稳定性验证
 
 使用小型C程序连续读取1000帧，统计：
 
@@ -1191,42 +1268,47 @@ MQTT发布
 
 本项目不建议把模型训练、MQTT、Web、CSV、JSON 放进内核。内核负责稳定访问硬件，用户态负责数据、模型和业务逻辑。这种分层既符合 Linux 工程习惯，也能完整复现论文系统。
 
-### 17.1 采用现有代码作为论文系统复现基础
+### 17.1 当前真实用户态项目
 
-当前目录中已经有一个可作为用户态系统基础的版本：
+当前项目已经完成应用层重构：
 
 ```text
-ReadBaseMlx90640_最新版本带预测/
-├── ReadBaseMlx90640.py
-├── ReadHTU21D.py
-├── GPmodel.py
-├── start_services.py
-├── mqtt_web/
-│   └── index.html
-└── model_csv_data/
+RAT-MONITOR-PROJECT-MASTER/
+├── src/app/rat_monitor/
+│   ├── daemon.py
+│   ├── config.py
+│   ├── features.py
+│   ├── mqtt_bus.py
+│   ├── storage.py
+│   ├── sensors/
+│   │   ├── mlx90640.py
+│   │   └── htu21d.py
+│   ├── model/gp_model.py
+│   ├── training/train_gpr.py
+│   └── analysis/
+├── src/native/
+│   ├── mlx90640_calibration_bridge.c
+│   └── Makefile
+├── src/web/index.html
+└── src/app/models/current/
     ├── train_all.csv
     └── final_model.pth
 ```
 
-这个版本已经包含：
+生产数据链不再调用Adafruit Blinka：
 
-- MLX90640 采集；
-- HTU21D 环境温度读取；
-- GPIO17 LED 状态控制；
-- Mosquitto MQTT 发布；
-- WebSocket 网页实时查看；
-- GPyTorch RQ-GPR 模型加载；
-- `final_model.pth`模型文件；
-- `train_all.csv`训练数据；
-- 预测核心体温并发布到网页。
+```text
+/dev/mlx90640 poll/read/ioctl
+  -> Python解析固定UAPI
+  -> ioctl读取EEPROM
+  -> Melexis官方校准API
+  -> 24x32摄氏温度矩阵
+  -> 论文特征
+  -> GPR预测
+  -> MQTT/Web
+```
 
-因此项目推进不要从零重写应用层。推荐策略是：
-
-1. 保留现有 Python 版本作为“论文系统复现版”；
-2. 按论文要求修正特征、阈值、湿度和边界帧过滤；
-3. 在 Raspberry Pi OS Lite 上先跑通完整系统；
-4. 再把底层读取逐步替换为 Linux 驱动接口；
-5. 最后移入 Buildroot 镜像。
+`--simulate`模式仍可在无硬件电脑上测试MQTT和特征流程，但生产模式必须存在`/dev/mlx90640`和校准共享库。
 
 ### 17.2 论文算法与现有代码的差距
 
@@ -1244,13 +1326,16 @@ ReadBaseMlx90640_最新版本带预测/
 
 现有代码中需要优化的地方：
 
-| 项目 | 现有代码 | 论文要求 | 修改建议 |
+| 项目 | 旧版问题 | 当前项目状态 |
 |---|---|---|---|
-| 温度阈值 | 固定 `24.0` | `Tenv + 4` | 改为根据 HTU21D 环境温度动态计算 |
-| 模型输入 | 10 维 | 12 维 | 加入 `averageAll` 和 `environmentTemperature` |
-| 湿度 | `ReadHTU21D.py`有函数，但主程序未发布 | 温湿度实时查看 | 主程序读取并 MQTT 发布湿度 |
-| 边界帧过滤 | 未完整实现论文边界丢弃 | 外围 2 像素丢弃 | 最高温点靠边则不保存、不预测或标记无效 |
-| 数据闭环 | 主要是加载已有模型 | 要包含采集、训练、分析 | 增加训练脚本、分析脚本和数据目录规范 |
+| I2C读取 | SMBus 8位command无法表达16位地址 | 内核raw `i2c_transfer()`发送16位地址并分块连续读 |
+| Python传感器 | Adafruit Blinka绕过自定义驱动 | 默认`/dev/mlx90640`，使用`poll/read/ioctl` |
+| 温度校准 | 驱动原始数据未进入校准算法 | 接入Melexis官方`ExtractParameters/CalculateTo` |
+| 温度阈值 | 固定 `24.0` | 已改为 `Tenv + 4` |
+| 模型输入 | 旧模型10维 | 兼容旧10维；论文12维需重新训练 |
+| 湿度 | 主程序未发布 | 已采集并发布 `relativeHumidity` |
+| 边界帧过滤 | 未实现 | 已实现外围2像素无效帧判断 |
+| 数据闭环 | 主要加载已有模型 | 已提供训练集构建、训练和评估脚本 |
 
 ### 17.3 完整用户态目录设计
 
@@ -1290,13 +1375,7 @@ ReadBaseMlx90640_最新版本带预测/
 └── logs/
 ```
 
-如果你暂时不重构代码，也可以先沿用当前目录：
-
-```text
-ReadBaseMlx90640_最新版本带预测/
-```
-
-但手册和答辩中要说清楚：最终工程版会按上面的目录拆分。
+旧目录只作为历史对照，不再作为生产运行入口。正式入口是安装后的`rat-monitor`命令。
 
 ### 17.4 12维特征定义
 
@@ -1560,7 +1639,7 @@ mosquitto_sub -h 树莓派IP -p 1883 -t "#" -v
 sudo apt update
 sudo apt install -y \
   python3 python3-venv python3-pip \
-  i2c-tools git \
+  i2c-tools git build-essential raspberrypi-kernel-headers \
   mosquitto mosquitto-clients \
   python3-dev libopenblas-dev
 ```
@@ -1598,7 +1677,7 @@ sudo systemctl restart mosquitto
 sudo systemctl status mosquitto
 ```
 
-### 19.3 部署现有项目代码
+### 19.3 部署当前真实项目
 
 在树莓派上建立目录：
 
@@ -1607,53 +1686,63 @@ sudo mkdir -p /home/yanglab/Mlx90640Data
 sudo chown -R $USER:$USER /home/yanglab/Mlx90640Data
 ```
 
-把 Windows 工作区中的目录复制到树莓派：
+把 Windows 工作区中的项目复制到树莓派：
 
 ```text
-C:\热成像\树莓派各版本的代码\ReadBaseMlx90640_最新版本带预测
+C:\热成像\树莓派各版本的代码\RAT-MONITOR-PROJECT-MASTER
 ```
 
 复制到：
 
 ```text
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640
+/home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
 ```
 
-最终树莓派上应有：
+可在Windows中执行：
+
+```powershell
+.\scripts\deploy_to_pi.ps1 -PiHost rat-monitor.local -PiUser yanglab
+```
+
+### 19.4 编译驱动、设备树和校准库
+
+```bash
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
+make -C src/kernel
+sudo make -C src/kernel install
+sudo depmod -a
+```
+
+编译设备树Overlay：
+
+```bash
+cpp -nostdinc \
+  -I/lib/modules/$(uname -r)/build/include \
+  -undef -x assembler-with-cpp \
+  src/buildroot/br2-external-rat-monitor/board/rat-monitor/rpi3/overlays/rat-monitor-overlay.dts \
+  | dtc -@ -I dts -O dtb -o rat-monitor.dtbo
+
+sudo cp rat-monitor.dtbo /boot/firmware/overlays/
+```
+
+旧系统启动分区是`/boot`时，将目标目录改为`/boot/overlays/`。
+
+获取并编译Melexis官方用户态校准库：
+
+```bash
+./scripts/fetch_melexis_library.sh
+make -C src/native
+```
+
+如果树莓派无法访问GitHub，在可联网电脑下载官方`melexis/mlx90640-library`，完整复制到：
 
 ```text
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/ReadBaseMlx90640.py
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/ReadHTU21D.py
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/GPmodel.py
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/model_csv_data/train_all.csv
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/model_csv_data/final_model.pth
-/home/yanglab/Mlx90640Data/ReadBaseMlx90640/mqtt_web/index.html
+vendor/melexis-mlx90640/
 ```
 
-### 19.4 创建 Python 虚拟环境
+然后只执行`make -C src/native`。
 
-```bash
-cd /home/yanglab/Mlx90640Data
-python3 -m venv mlx90640_venv
-source mlx90640_venv/bin/activate
-python -m pip install --upgrade pip
-```
-
-安装基础包：
-
-```bash
-pip install numpy pandas paho-mqtt smbus2 gpiozero adafruit-blinka adafruit-circuitpython-mlx90640
-```
-
-安装模型包：
-
-```bash
-pip install torch gpytorch scikit-learn joblib matplotlib
-```
-
-如果树莓派3安装 `torch` 很慢或失败，优先使用 Raspberry Pi OS 64-bit，并确认 Python 版本有可用 wheel。实在失败时，先完成“加载已有模型预测”以外的采集、MQTT、Web，再单独处理模型环境。
-
-### 19.5 开启 I2C-1 和 I2C-3
+### 19.5 开启 I2C、设备树和驱动
 
 编辑：
 
@@ -1672,6 +1761,7 @@ sudo nano /boot/config.txt
 ```text
 dtparam=i2c_arm=on
 dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=4,i2c_gpio_scl=5
+dtoverlay=rat-monitor
 ```
 
 重启：
@@ -1690,16 +1780,39 @@ i2cdetect -y 3
 期望：
 
 ```text
-I2C-1: 0x33  MLX90640
+I2C-1: 0x33或UU  MLX90640；UU表示已被驱动绑定
 I2C-3: 0x40  HTU21D
 ```
 
-### 19.6 手动运行完整系统
+检查驱动：
 
 ```bash
-cd /home/yanglab/Mlx90640Data/ReadBaseMlx90640
-source /home/yanglab/Mlx90640Data/mlx90640_venv/bin/activate
-python ReadBaseMlx90640.py
+ls -l /dev/mlx90640
+dmesg | grep -i mlx90640
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER/lib
+cc -I../include rat_mlx90640_read.c -o rat_mlx90640_read
+sudo ./rat_mlx90640_read /dev/mlx90640
+```
+
+### 19.6 创建Python环境
+
+```bash
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+pip install -e src/app
+```
+
+不再安装`adafruit-blinka`或`adafruit-circuitpython-mlx90640`。生产读取必须通过`/dev/mlx90640`。
+
+### 19.7 手动运行完整系统
+
+```bash
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
+source .venv/bin/activate
+rat-monitor
 ```
 
 另开一个 SSH 窗口观察 MQTT：
@@ -1711,8 +1824,8 @@ mosquitto_sub -h 127.0.0.1 -t "#" -v
 再开网页服务：
 
 ```bash
-cd /home/yanglab/Mlx90640Data/ReadBaseMlx90640/mqtt_web
-source /home/yanglab/Mlx90640Data/mlx90640_venv/bin/activate
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER/src/web
+source ../../.venv/bin/activate
 python -m http.server 8000
 ```
 
@@ -1724,61 +1837,36 @@ http://树莓派IP:8000
 
 能看到热图、环境参数和预测体温后，说明论文系统主体已经跑通。
 
-### 19.7 systemd 开机自启动
+### 19.8 systemd 开机自启动
 
-采集服务：
+项目已经提供：
 
-```ini
-[Unit]
-Description=Run MLX90640 Data Collection and Prediction
-After=network-online.target mosquitto.service
-Wants=network-online.target
-
-[Service]
-ExecStart=/home/yanglab/Mlx90640Data/mlx90640_venv/bin/python /home/yanglab/Mlx90640Data/ReadBaseMlx90640/ReadBaseMlx90640.py
-WorkingDirectory=/home/yanglab/Mlx90640Data/ReadBaseMlx90640
-User=yanglab
-Restart=always
-RestartSec=3
-StandardOutput=append:/home/yanglab/Mlx90640Data/log/myReadTemperature_output.log
-StandardError=append:/home/yanglab/Mlx90640Data/log/myReadTemperature_error.log
-
-[Install]
-WantedBy=multi-user.target
-```
-
-网页服务：
-
-```ini
-[Unit]
-Description=Start MLX90640 Web Page
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/home/yanglab/Mlx90640Data/mlx90640_venv/bin/python -m http.server 8000
-WorkingDirectory=/home/yanglab/Mlx90640Data/ReadBaseMlx90640/mqtt_web
-User=yanglab
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
+```text
+config/systemd/rat-monitor.service
+config/systemd/rat-monitor-web.service
 ```
 
 启用：
 
 ```bash
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
+sudo cp config/systemd/rat-monitor.service /etc/systemd/system/
+sudo cp config/systemd/rat-monitor-web.service /etc/systemd/system/
+sudo cp config/udev/99-rat-monitor.rules /etc/udev/rules.d/
+sudo usermod -aG i2c,gpio yanglab
+sudo udevadm control --reload-rules
+sudo udevadm trigger
 sudo systemctl daemon-reload
-sudo systemctl enable --now myReadTemperature.service
-sudo systemctl enable --now myhttp.service
+sudo systemctl enable --now rat-monitor.service
+sudo systemctl enable --now rat-monitor-web.service
 ```
 
 检查：
 
 ```bash
-systemctl status myReadTemperature.service
-systemctl status myhttp.service
-journalctl -u myReadTemperature.service -f
+systemctl status rat-monitor.service
+systemctl status rat-monitor-web.service
+journalctl -u rat-monitor.service -f
 ```
 
 ## 20. 采集、训练、预测、分析全流程
@@ -1889,14 +1977,23 @@ train_all.csv
 进入虚拟环境：
 
 ```bash
-cd /home/yanglab/Mlx90640Data/ReadBaseMlx90640
-source /home/yanglab/Mlx90640Data/mlx90640_venv/bin/activate
+cd /home/yanglab/Mlx90640Data/RAT-MONITOR-PROJECT-MASTER
+source .venv/bin/activate
 ```
 
-训练脚本建议命名为：
+训练脚本：
 
 ```text
-model/train_gpr.py
+src/app/rat_monitor/training/train_gpr.py
+```
+
+论文12维新数据训练示例：
+
+```bash
+python -m rat_monitor.training.train_gpr \
+  --csv data/train/train_all_12d.csv \
+  --out src/app/models/paper12 \
+  --mode 12d_paper
 ```
 
 训练流程：
@@ -2304,8 +2401,11 @@ BUILD_TIME=...
 ### 24.4 论文完整系统层
 
 - Raspberry Pi OS Lite 展示版能够完整运行；
-- `ReadBaseMlx90640.py`能读取 MLX90640；
-- `ReadHTU21D.py`能读取环境温度和湿度；
+- `rat-monitor`通过`/dev/mlx90640`读取原始帧；
+- Python生产依赖中不存在Adafruit Blinka MLX90640包；
+- EEPROM能通过ioctl读取并成功执行`MLX90640_ExtractParameters`；
+- 两个subpage经过`MLX90640_CalculateTo`形成24×32摄氏温度矩阵；
+- HTU21D模块能读取环境温度和湿度；
 - `final_model.pth`能在树莓派本机加载；
 - 树莓派本机能输出预测核心体温；
 - `sensor/temperature`持续发布 24×32 热矩阵；

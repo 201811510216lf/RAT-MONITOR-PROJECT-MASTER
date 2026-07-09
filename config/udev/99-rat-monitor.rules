@@ -1,0 +1,2 @@
+KERNEL=="mlx90640", GROUP="i2c", MODE="0660"
+
